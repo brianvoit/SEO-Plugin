@@ -1,0 +1,99 @@
+<!--
+  Modula's per-image "Edit Metadata" modal, from a real "Save Page" of a
+  gallery edit screen (trehus.biz, wp-admin/post.php?post=5986&action=edit).
+  The modal markup is verbatim. Three things are trimmed: the TinyMCE toolbar
+  (dozens of nested mce-* wrappers with nothing to test), the "Configure API
+  Key" button's SVG, and everything on the page outside the modal. The
+  TinyMCE editor iframe (#modula_gallery_description_ifr) was stripped by
+  the page save and is put back here, since it's what the caption fill
+  writes into.
+
+  The gallery's own post-title input (#title) is kept outside the modal on
+  purpose. The classic attachment screen's Title selector is #title, so any
+  unscoped selector would put a button on the gallery name.
+-->
+<!DOCTYPE html>
+<html>
+<body class="wp-admin post-type-modula-gallery">
+<div id="titlediv">
+  <input type="text" name="post_title" size="30" value="Project – Hopkins Saloon &amp; Suite" id="title" spellcheck="true" autocomplete="off">
+</div>
+
+<div id="wp-media-modal" tabindex="0" class="media-modal wp-core-ui" role="dialog" aria-labelledby="media-frame-title">
+  <button type="button" class="media-modal-close"><span class="media-modal-icon" aria-hidden="true"></span><span class="screen-reader-text">Close dialog</span></button>
+  <div class="media-modal-content" role="document"><div class="edit-attachment-frame mode-select hide-menu hide-router modula-edit-popup">
+    <div class="modula-ai-report">
+      <button class="modula-ai-report-button button button-primary media-button button-large configure-api" id="modula-ai-report-generate-button" data-action="generate">
+        <span class="modula-ai-btn-text">Configure API Key</span>
+      </button>
+    </div>
+    <div class="edit-media-header">
+      <button class="left dashicons"><span class="screen-reader-text">Edit previous media item</span></button>
+      <button class="right dashicons"><span class="screen-reader-text">Edit next media item</span></button>
+    </div>
+    <div class="media-frame-title">
+      <h1>Edit Metadata</h1>
+    </div>
+    <div class="media-frame-content">
+      <div class="attachment-details save-ready">
+        <!-- Left -->
+        <div class="attachment-media-view portrait">
+          <div class="thumbnail thumbnail-image">
+            <img class="details-image" src="https://www.trehus.biz/wp-content/uploads/2026/09/IMG_3689-1-scaled.webp" draggable="false">
+          </div>
+        </div>
+        <!-- Right -->
+        <div class="attachment-info">
+          <!-- Settings -->
+          <div class="settings">
+            <!-- Attachment ID -->
+            <input type="hidden" name="id" value="5996">
+            <!-- Image Title -->
+            <div class="setting">
+              <label for="title" class="name">Title</label>
+              <input type="text" name="title">
+              <div class="description">
+                Image titles can take any type of HTML.
+              </div>
+            </div>
+            <!-- Alt Text -->
+            <div class="setting">
+              <label for="alt" class="name">Alt Text</label>
+              <input type="text" name="alt">
+              <div class="description">
+                Very important for SEO, the Alt Text describes the image.
+              </div>
+            </div>
+            <!-- Caption Text -->
+            <div class="setting">
+              <label for="description" class="name">Caption Text</label>
+              <div class="wp-core-ui wp-editor-wrap tmce-active" id="wp-modula_gallery_description-wrap"><div class="wp-editor-tools"><div class="wp-editor-tabs"><button type="button" data-wp-editor-id="modula_gallery_description" id="modula_gallery_description-tmce" class="wp-switch-editor switch-tmce">Visual</button><button type="button" data-wp-editor-id="modula_gallery_description" id="modula_gallery_description-html" class="wp-switch-editor switch-html">Code</button></div><div class="wp-editor-container"><div id="mceu_426" class="mce-tinymce mce-container mce-panel" role="application"><div id="mceu_435" class="mce-edit-area mce-container mce-panel mce-stack-layout-item mce-last" role="group"><iframe id="modula_gallery_description_ifr" title="Rich Text Area"></iframe></div></div><textarea id="modula_gallery_description" name="description" style="display: none;" aria-hidden="true"></textarea></div></div></div>
+            </div>
+            <!-- Link -->
+            <div class="setting modula-link modula-hide">
+              <div>
+                <label for="link" class="name">URL</label>
+                <input type="text" name="link">
+              </div>
+            </div>
+            <!-- Hide from lightbox -->
+            <div class="setting modula-toggle-lightbox">
+              <div class="modula-toggle">
+                <label for="hide_title" class="name">Hide Title</label>
+                <input class="modula-toggle__input" type="checkbox" name="hide_title" value="1">
+              </div>
+            </div>
+          </div>
+          <!-- /.settings -->
+          <div class="actions">
+            <a href="#" class="modula-gallery-meta-submit button media-button button-large button-primary media-button-insert" title="Save Metadata">Save</a>
+            <a href="#" class="modula-gallery-meta-submit-close button media-button button-large media-button-insert" title="Save &amp; Close">Save &amp; Close</a>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div></div>
+  <div class="media-modal-backdrop"></div>
+</div>
+</body>
+</html>

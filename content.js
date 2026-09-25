@@ -1751,9 +1751,9 @@ function wpsReadField(sel) {
   return el && el.value ? el.value.trim() : '';
 }
 
-function wpsBuildContext(imageUrl, { cfg, tracked, brand }) {
+function wpsBuildContext(imageUrl, { cfg, tracked, brand }, fields = WPS_FIELDS) {
   const filename = imageUrl ? imageUrl.split('/').pop().split('?')[0] : '';
-  const existing = WPS_FIELDS
+  const existing = fields
     .map(f => {
       const val = f.selectors.map(wpsReadField).find(Boolean);
       return val ? `Current ${f.label}: "${val}"` : null;
@@ -1778,11 +1778,11 @@ function wpsBuildContext(imageUrl, { cfg, tracked, brand }) {
   ].filter(Boolean).join('\n\n');
 }
 
-async function wpsGenerate(fieldKey, imageUrl, kw) {
+async function wpsGenerate(fieldKey, imageUrl, kw, fields = WPS_FIELDS) {
   const { claudeApiKey } = await browser.storage.local.get('claudeApiKey');
   if (!claudeApiKey) throw new Error('No Claude API key — add one in the extension Settings.');
 
-  const context = wpsBuildContext(imageUrl, kw);
+  const context = wpsBuildContext(imageUrl, kw, fields);
   const imageData = await wpsImageBase64(imageUrl);
   const userContent = imageData
     ? [
@@ -1843,6 +1843,39 @@ function wpsFillField(el, value) {
   el.dispatchEvent(new Event('input', { bubbles: true }));
   el.dispatchEvent(new Event('change', { bubbles: true }));
 }
+
+// ── Modula gallery "Edit Metadata" modal ────────────────────────────────────
+// Modula's own per-image editor on a gallery's edit screen: Title, Alt Text
+// and Caption Text, no Description. Selectors are scoped to the modal because
+// the gallery screen's own post-title input is #title — the classic screen's
+// title selector would land the button on the gallery name instead.
+const WPS_MODULA_SCOPE = '.modula-edit-popup';
+
+// Modula's Caption is a TinyMCE editor over a hidden <textarea>. Its Save
+// handler calls wp.editor.getContent(), which — in the Visual tab — first
+// serializes TinyMCE's iframe body back INTO that textarea, overwriting
+// anything written to the textarea alone. So the text also has to land in the
+// iframe body; in the Code tab TinyMCE is hidden and the textarea itself is
+// what's read. Writing both covers either tab.
+function wpsFillModulaCaption(el, value) {
+  wpsFillField(el, value);
+  try {
+    const body = document.getElementById(`${el.id}_ifr`)?.contentDocument?.body;
+    if (body) {
+      const p = body.ownerDocument.createElement('p');
+      p.textContent = value;
+      body.replaceChildren(p);
+    }
+  } catch { /* editor not initialised yet — the textarea write still stands */ }
+}
+
+// Alt first, as on the WP screens, so Generate All's later fields see it as
+// context. Everything but the selectors (and the caption's fill) is shared.
+const WPS_MODULA_FIELDS = [
+  { ...WPS_FIELDS[0], selectors: [`${WPS_MODULA_SCOPE} input[name="alt"]`] },
+  { ...WPS_FIELDS[1], selectors: [`${WPS_MODULA_SCOPE} input[name="title"]`] },
+  { ...WPS_FIELDS[2], selectors: [`${WPS_MODULA_SCOPE} textarea[name="description"]`], fill: wpsFillModulaCaption }
+];
 
 // ── Block editor (Gutenberg) image sidebar ──────────────────────────────────
 // Only the Alt Text field exists here, and its control ids are generated
@@ -1905,7 +1938,7 @@ const WPS_GLYPH_AGAIN = '↻';
 
 // urlResolver lets a caller override how the image URL is found (the block
 // editor resolves it from the selected block, not from around the field).
-function wpsMakeButton(field, el, urlResolver) {
+function wpsMakeButton(field, el, urlResolver, fields = WPS_FIELDS) {
   const btn = document.createElement('button');
   btn.type = 'button';            // never submit the surrounding WP form
   let hasRun = false;
@@ -1936,8 +1969,8 @@ function wpsMakeButton(field, el, urlResolver) {
     try {
       const imageUrl = urlResolver ? urlResolver() : wpsImageUrl(el);
       const kw = await wpsKeywordContext();
-      const text = await wpsGenerate(field.key, imageUrl, kw);
-      wpsFillField(el, text);
+      const text = await wpsGenerate(field.key, imageUrl, kw, fields);
+      (field.fill || wpsFillField)(el, text);
       hasRun = true;
       setState('✓', '#16a34a', restTitle());
     } catch (err) {
@@ -1985,13 +2018,19 @@ function wpsPlaceButton(el, btn) {
 // Runs the four fields sequentially rather than in parallel: alt lands first so
 // the later fields see it as context, and four concurrent vision calls would
 // risk rate limits for no gain.
-function wpsPresentFields() {
-  return WPS_FIELDS
+function wpsPresentFields(fields = WPS_FIELDS) {
+  return fields
     .map(f => ({ field: f, el: f.selectors.map(s => document.querySelector(s)).find(Boolean) }))
     .filter(x => x.el);
 }
 
-function wpsMakeGenerateAllButton() {
+// "Alt text, Title, Caption and Description" — whichever fields this screen has.
+function wpsFieldList(fields) {
+  const labels = fields.map(f => f.label);
+  return labels.length > 1 ? `${labels.slice(0, -1).join(', ')} and ${labels.at(-1)}` : labels.join('');
+}
+
+function wpsMakeGenerateAllButton(fields = WPS_FIELDS) {
   const btn = document.createElement('button');
   btn.type = 'button';
   btn.style.cssText = [
@@ -2003,7 +2042,7 @@ function wpsMakeGenerateAllButton() {
   ].join(';');
   const rest = () => { btn.textContent = '✦ Generate All'; btn.style.background = '#2563eb'; };
   rest();
-  btn.title = 'Generate Alt Text, Title, Caption and Description';
+  btn.title = `Generate ${wpsFieldList(fields)}`;
 
   btn.addEventListener('click', async (e) => {
     e.preventDefault();
@@ -2012,7 +2051,7 @@ function wpsMakeGenerateAllButton() {
     btn.disabled = true;
     btn.style.background = '#6b7280';
 
-    const targets = wpsPresentFields();
+    const targets = wpsPresentFields(fields);
     let done = 0, failed = 0;
     try {
       const kw = await wpsKeywordContext();
@@ -2020,8 +2059,8 @@ function wpsMakeGenerateAllButton() {
       for (const { field, el } of targets) {
         btn.textContent = `✦ ${field.label}… (${done + 1}/${targets.length})`;
         try {
-          const text = await wpsGenerate(field.key, imageUrl, kw);
-          wpsFillField(el, text);
+          const text = await wpsGenerate(field.key, imageUrl, kw, fields);
+          (field.fill || wpsFillField)(el, text);
           el.__seoiMarkRun?.();
           done++;
         } catch { failed++; }
@@ -2044,12 +2083,16 @@ function wpsMakeGenerateAllButton() {
   return btn;
 }
 
-function wpsInjectGenerateAll() {
-  if (document.querySelector('[data-seoi-genall]')) return;      // idempotent
-  const altEl = WPS_FIELDS[0].selectors.map(s => document.querySelector(s)).find(Boolean);
+// `anchorEl` is the field Generate All sits above — Alt Text on the WP
+// screens (their first field), the first field in DOM order elsewhere.
+// `scope` bounds the idempotency check, so a button in some other, hidden
+// editor on the same page doesn't stop this one from being added.
+function wpsInjectGenerateAll(fields = WPS_FIELDS, anchorEl = null, scope = document) {
+  if (scope.querySelector('[data-seoi-genall]')) return;      // idempotent
+  const altEl = anchorEl || fields[0].selectors.map(s => document.querySelector(s)).find(Boolean);
   if (!altEl) return;
 
-  const btn = wpsMakeGenerateAllButton();
+  const btn = wpsMakeGenerateAllButton(fields);
   btn.setAttribute('data-seoi-genall', '1');
 
   // Sit above the Alt Text row, spanning the full width of the field area.
@@ -2073,21 +2116,60 @@ function wpsInjectGenerateAll() {
   altEl.parentElement?.insertBefore(btn, altEl);
 }
 
+// Modula stacks each label above its field, so the button goes at the far
+// right of the label's own row rather than on a line beneath it. The label is
+// moved into a flex row instead of being stretched to full width itself:
+// Modula's labels say for="title"/"alt"/…, and the gallery screen's own post
+// title claims id="title", so a full-width Title label would send a click
+// anywhere along the row to the gallery name. The label's bottom margin moves
+// to the row, so the button centres on the label text, not on text + margin.
+// Modula's own CSS gives these labels min-width:100%, which inside a flex row
+// takes the whole width and pushes the button off the right edge — cleared.
+function wpsPlaceButtonInline(el, btn) {
+  const label = el.closest('.setting')?.querySelector('label.name');
+  if (!label) { wpsPlaceButton(el, btn); return; }
+  const row = document.createElement('div');
+  row.dataset.seoiRow = '1';
+  row.style.cssText = 'display:flex;align-items:center;justify-content:space-between;gap:8px';
+  row.style.marginBottom = window.getComputedStyle(label).marginBottom;
+  label.replaceWith(row);
+  label.style.marginBottom = '0';
+  label.style.minWidth = '0';
+  btn.style.marginTop = '0';
+  btn.style.flexShrink = '0';
+  row.append(label, btn);
+}
+
+function wpsInjectFieldButtons(fields, place = wpsPlaceButton) {
+  fields.forEach(field => {
+    field.selectors.forEach(sel => {
+      document.querySelectorAll(sel).forEach(el => {
+        if (el.dataset[WPS_BTN_MARK]) return;      // already has a button
+        el.dataset[WPS_BTN_MARK] = '1';
+        place(el, wpsMakeButton(field, el, null, fields));
+      });
+    });
+  });
+}
+
+// Generate All sits above Title here — Modula's first field — so it heads
+// the field list the same way it heads Alt Text on the WP screens.
+function wpsInjectModula() {
+  const popup = document.querySelector(WPS_MODULA_SCOPE);
+  if (!popup) return;
+  wpsInjectFieldButtons(WPS_MODULA_FIELDS, wpsPlaceButtonInline);
+  const first = popup.querySelector('.settings .setting input[name], .settings .setting textarea[name]');
+  wpsInjectGenerateAll(WPS_MODULA_FIELDS, first, popup);
+}
+
 function wpsInjectButtons() {
   if (!wpsIsAdmin()) return;
   // The block editor's image sidebar is not an attachment screen and exposes
   // only Alt Text, so it's handled separately from the four-field screens.
   wpsInjectGutenbergAlt();
+  wpsInjectModula();
   if (!wpsIsAttachmentScreen()) return;
-  WPS_FIELDS.forEach(field => {
-    field.selectors.forEach(sel => {
-      document.querySelectorAll(sel).forEach(el => {
-        if (el.dataset[WPS_BTN_MARK]) return;      // already has a button
-        el.dataset[WPS_BTN_MARK] = '1';
-        wpsPlaceButton(el, wpsMakeButton(field, el));
-      });
-    });
-  });
+  wpsInjectFieldButtons(WPS_FIELDS);
   wpsInjectGenerateAll();
 }
 

@@ -3,6 +3,67 @@
 const GEN_FIELD_LABELS = { title: 'title tag', meta: 'meta description' };
 const genSuggestions = { title: '', meta: '' };
 
+// Bumped to abandon a run in progress (dismissed, or the page data changed).
+// generateField can now make several calls, so it needs a way to be stopped.
+const genRunIds = { title: 0, meta: 0 };
+
+// Spending guard, not a quality bar. With the exact miss fed back each time, a
+// reachable range is normally hit in the first few calls. Only something like
+// a client rule that can't fit the range should ever get this far.
+const GEN_MAX_ATTEMPTS = 25;
+
+// Reduce a reply to the text that will be copied, so the count we check is the
+// count the user gets. Models sometimes add wrapping quotes or a line break.
+function cleanGenText(raw) {
+  const text = String(raw || '').replace(/\s+/g, ' ').trim();
+  const quoted = text.match(/^"([^"]*)"$/) || text.match(/^\u201c([^\u201c\u201d]*)\u201d$/);
+  return quoted ? quoted[1].trim() : text;
+}
+
+// Ask Claude for text until it lands inside ranges.min–ranges.max, and return
+// only text that does. Returns null if the run was cancelled. Models can't
+// count characters reliably, so each retry states the measured length and how
+// far off it was. Only the latest miss is sent back, to keep retries cheap.
+async function generateWithinRange({ claudeApiKey, system, context, fieldLabel, ranges, isCancelled, onAttempt }) {
+  const { min, max } = ranges;
+  if (min > max) {
+    throw new Error(`The ${fieldLabel} range in Settings has a minimum (${min}) above its maximum (${max}).`);
+  }
+
+  let messages = [{ role: 'user', content: context }];
+  for (let attempt = 1; attempt <= GEN_MAX_ATTEMPTS; attempt++) {
+    onAttempt(attempt);
+    const data = await claudeFetch({
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-api-key': claudeApiKey,
+        'anthropic-version': '2023-06-01',
+        'anthropic-dangerous-direct-browser-access': 'true'
+      },
+      body: JSON.stringify({ model: MODEL_LIGHT, max_tokens: 200, system, messages })
+    });
+    if (isCancelled()) return null;
+
+    const text = cleanGenText(claudeText(data));
+    const len = text.length;
+    if (len && len >= min && len <= max) return text;
+
+    messages = [{ role: 'user', content: context }];
+    // The API rejects an empty assistant turn, so an empty reply just restarts.
+    if (len) {
+      const miss = len > max
+        ? `${len - max} over the ${max}-character maximum. Shorten it by cutting or replacing words`
+        : `${min - len} under the ${min}-character minimum. Expand it with specific detail from the page`;
+      messages.push(
+        { role: 'assistant', content: text },
+        { role: 'user', content: `That is ${len} characters, ${miss}, and keep it a complete, natural phrase. It must be ${min}-${max} characters including spaces. Return only the ${fieldLabel} text.` }
+      );
+    }
+  }
+  throw new Error(`No ${fieldLabel} fit ${min}-${max} characters after ${GEN_MAX_ATTEMPTS} attempts. Try again, or widen the range in Settings (⚙).`);
+}
+
 // Client-level content-generation settings (Settings → Clients → Focus
 // Keywords / Image SEO) apply the same way to every "Generate with Claude"
 // text field — Title, Meta, OG, Twitter — as they already do to the WP Media
@@ -36,6 +97,10 @@ async function generateField(field) {
   const metaEl  = document.getElementById(`${field}-gen-meta`);
 
   if (!pageData || btn.disabled) return;
+
+  const runId = ++genRunIds[field];
+  const isCancelled = () => genRunIds[field] !== runId;
+  genSuggestions[field] = '';
 
   btn.disabled = true;
   btn.querySelector('.icon-generate').classList.add('hidden');
@@ -116,30 +181,19 @@ async function generateField(field) {
 - Target length: ${ranges.min}-${ranges.max} characters, ideally close to ${ranges.target} characters.
 - Return only the ${fieldLabel} text, nothing else — no quotes, no labels, no explanation.${intentLine}${sentimentLine}${keywordLine}${focusKeywordLine}${toneLine}${rulesLine}`;
 
-    const data = await claudeFetch({
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'x-api-key': claudeApiKey,
-        'anthropic-version': '2023-06-01',
-        'anthropic-dangerous-direct-browser-access': 'true'
-      },
-      body: JSON.stringify({
-        model: MODEL_LIGHT,
-        max_tokens: 200,
-        system,
-        messages: [{ role: 'user', content: context }]
-      })
+    if (isCancelled()) return;
+    const suggestion = await generateWithinRange({
+      claudeApiKey, system, context, fieldLabel, ranges, isCancelled,
+      onAttempt: n => { textEl.textContent = n === 1 ? 'Generating…' : `Generating… (attempt ${n})`; }
     });
-
-    const suggestion = claudeText(data).trim();
-    if (!suggestion) throw new Error('Empty response from Claude');
+    if (suggestion === null) return;
 
     genSuggestions[field] = suggestion;
     textEl.textContent = suggestion;
     metaEl.textContent = `${suggestion.length} chars`;
     metaEl.className = 'gen-result-meta ' + countColorClass(suggestion.length, ranges);
   } catch (err) {
+    if (isCancelled()) return;
     result.classList.add('is-error');
     textEl.textContent = err.message;
   } finally {
@@ -162,6 +216,7 @@ document.querySelectorAll('[id$="-gen-regen"]').forEach(btn => {
 // AI text doesn't linger over freshly-read page metadata.
 function clearGenResults() {
   ['title', 'meta'].forEach(field => {
+    genRunIds[field]++;
     genSuggestions[field] = '';
     document.getElementById(`${field}-gen-result`).classList.add('hidden');
   });
@@ -571,13 +626,16 @@ async function loadAiInsights(forceRefresh = false) {
 
 document.querySelectorAll('[id$="-gen-copy"]').forEach(btn => {
   btn.addEventListener('click', async () => {
-    await copyToClipboard(genSuggestions[btn.dataset.field] ?? '');
+    const text = genSuggestions[btn.dataset.field];
+    if (!text) return; // still generating, or the run failed
+    await copyToClipboard(text);
     flashCopyBtn(btn);
   });
 });
 
 document.querySelectorAll('[id$="-gen-dismiss"]').forEach(btn => {
   btn.addEventListener('click', () => {
+    genRunIds[btn.dataset.field]++; // also stops a run that is still retrying
     document.getElementById(`${btn.dataset.field}-gen-result`).classList.add('hidden');
   });
 });

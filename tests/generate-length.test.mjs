@@ -1,6 +1,6 @@
-// Tests that the Title Tag and Meta Description generators only ever show text
-// inside the character range from Settings, retrying until they get some.
-// Runs the real section of popup-generate.js against the real popup.html, with
+// Tests that the Title Tag, Meta Description, Open Graph and Twitter generators
+// only ever show text that fits their character limits, retrying until they get
+// some. Runs the real sections of popup-generate.js against the real popup.html, with
 // only the Claude round trip stubbed.
 
 import { test, describe } from 'node:test';
@@ -12,10 +12,10 @@ import { ROOT } from './helpers.mjs';
 
 const src = await readFile(path.join(ROOT, 'popup-generate.js'), 'utf8');
 const html = await readFile(path.join(ROOT, 'popup.html'), 'utf8');
-const END = '// ─── Generate OG / Twitter text fields';
+const END = '// ─── Page insights: sentiment';
 const COPY = `document.querySelectorAll('[id$="-gen-copy"]')`;
 
-test('the generator section is still where the test expects it', () => {
+test('the generator sections are still where the test expects it', () => {
   assert.ok(src.indexOf(END) > 0, `could not find "${END}"`);
   assert.ok(src.indexOf(COPY) > src.indexOf(END), 'could not find the copy/dismiss handlers');
 });
@@ -38,22 +38,34 @@ function load(reply, ranges = { title: { min: 30, target: 55, max: 70 }, meta: {
     sendMessageWithTimeout: async () => ({ keywords: [] }),
     charRanges: ranges,
     allBrandedTerms: {},
-    OG_INTENT_GUIDANCE: {}, OG_SENTIMENT_GUIDANCE: {},
     MODEL_LIGHT: 'test-model',
     claudeFetch: async (opts) => {
       const body = JSON.parse(opts.body);
       calls.push(body);
-      for (const f of ['title', 'meta']) shown.push(doc.getElementById(`${f}-gen-text`).textContent);
+      shown.push(doc.body.textContent);
       return reply(calls.length, body);
     },
     claudeText: (text) => text,
     countColorClass: () => 'is-count-green',
     copyToClipboard: async (t) => { copied.push(t); },
-    flashCopyBtn: () => {}
+    flashCopyBtn: () => {},
+    labelIconButton: (btn, text) => { btn.title = text; },
+    svgFromString: () => doc.createElement('i')
   };
-  const mod = new Function(...Object.keys(deps), `${source}; return { generateField, clearGenResults, GEN_MAX_ATTEMPTS };`)(...Object.values(deps));
+  const mod = new Function(...Object.keys(deps), `${source}; return { generateField, generateOGField, clearGenResults, GEN_MAX_ATTEMPTS };`)(...Object.values(deps));
   const el = (id) => doc.getElementById(id);
-  return { ...mod, el, calls, shown, copied };
+  // The parts of popup-inspector.js's appendOGRow that generateOGField uses.
+  const body = doc.createElement('div');
+  body.innerHTML = '<button><i class="icon-generate"></i><i class="icon-spinner hidden"></i></button><div class="gen-result hidden"></div>';
+  doc.body.appendChild(body);
+  const og = {
+    body,
+    btn: body.querySelector('button'),
+    result: body.querySelector('.gen-result'),
+    button: (title) => body.querySelector(`.gen-result button[title="${title}"]`),
+    run: (key) => mod.generateOGField(key, body, body.querySelector('button'))
+  };
+  return { ...mod, el, og, calls, shown, copied };
 }
 
 describe('title and meta generators only return text that fits', () => {
@@ -74,7 +86,7 @@ describe('title and meta generators only return text that fits', () => {
       await g.generateField(field);
       assert.equal(g.calls.length, 3);
       assert.equal(g.el(`${field}-gen-text`).textContent, replies[2]);
-      assert.ok(!g.shown.includes(replies[0]) && !g.shown.includes(replies[1]));
+      assert.ok(!g.shown.some(s => s.includes(replies[0]) || s.includes(replies[1])));
     });
   }
 
@@ -114,7 +126,7 @@ describe('title and meta generators only return text that fits', () => {
     await g.generateField('title');
     assert.equal(g.calls.length, g.GEN_MAX_ATTEMPTS);
     assert.ok(g.el('title-gen-result').classList.contains('is-error'));
-    assert.match(g.el('title-gen-text').textContent, /No title tag fit 30-70 characters/);
+    assert.match(g.el('title-gen-text').textContent, /No title tag met the length limit \(30-70 characters\).*Settings/);
     g.el('title-gen-copy').click();
     assert.deepEqual(g.copied, []);
     assert.equal(g.el('btn-generate-title').disabled, false);
@@ -135,5 +147,56 @@ describe('title and meta generators only return text that fits', () => {
       assert.ok(g.el('title-gen-result').classList.contains('hidden'));
       assert.equal(g.el('btn-generate-title').disabled, false);
     }
+  });
+});
+
+describe('Open Graph and Twitter generators only return text that fits', () => {
+  for (const [key, max] of [['og:title', 60], ['og:description', 125], ['twitter:title', 60], ['twitter:description', 125]]) {
+    test(`${key}: ${max} is accepted, ${max + 1} is retried and never shown`, async () => {
+      const g = load((n) => chars(n === 1 ? max + 1 : max));
+      await g.og.run(key);
+      assert.equal(g.calls.length, 2);
+      assert.equal(g.og.result.querySelector('.gen-result-text').textContent, chars(max));
+      assert.equal(g.og.result.querySelector('.gen-result-meta').textContent, `${max} chars`);
+      assert.ok(!g.shown.some(s => s.includes(chars(max + 1))));
+      assert.match(g.shown[1], /Generating… \(attempt 2\)/);
+      assert.match(g.calls[1].messages[2].content, new RegExp(`1 over the ${max}-character maximum.*must be ${max} characters or fewer`));
+      g.og.button('Copy suggestion').click();
+      assert.deepEqual(g.copied, [chars(max)]);
+    });
+  }
+
+  test('there is no minimum, so short text is accepted', async () => {
+    const g = load(() => chars(12));
+    await g.og.run('og:title');
+    assert.equal(g.calls.length, 1);
+  });
+
+  test('if nothing ever fits it stops with an error that does not mention Settings', async () => {
+    const g = load(() => chars(200));
+    await g.og.run('og:title');
+    assert.equal(g.calls.length, g.GEN_MAX_ATTEMPTS);
+    assert.ok(g.og.result.classList.contains('is-error'));
+    assert.match(g.og.result.textContent, /No og:title met the length limit \(60 characters or fewer\)/);
+    assert.doesNotMatch(g.og.result.textContent, /Settings/);
+    assert.equal(g.og.btn.disabled, false);
+  });
+
+  test('Dismiss, a page refresh, or the row being rebuilt stops the retries', async () => {
+    for (const stop of [g => g.og.button('Dismiss').click(), g => g.clearGenResults(), g => g.og.body.remove()]) {
+      const g = load((n) => { if (n === 2) stop(g); return chars(200); });
+      await g.og.run('og:title');
+      assert.equal(g.calls.length, 2);
+      assert.ok(g.og.result.classList.contains('hidden'));
+      assert.equal(g.og.btn.disabled, false);
+    }
+  });
+
+  test('a dismissed field can be generated again', async () => {
+    const g = load((n) => { if (n === 1) g.og.button('Dismiss').click(); return chars(50); });
+    await g.og.run('og:title');
+    await g.og.run('og:title');
+    assert.ok(!g.og.result.classList.contains('hidden'));
+    assert.equal(g.og.result.querySelector('.gen-result-text').textContent, chars(50));
   });
 });

@@ -4,7 +4,8 @@ const GEN_FIELD_LABELS = { title: 'title tag', meta: 'meta description' };
 const genSuggestions = { title: '', meta: '' };
 
 // Bumped to abandon a run in progress (dismissed, or the page data changed).
-// generateField can now make several calls, so it needs a way to be stopped.
+// A run can make several calls, so it needs a way to be stopped. Keyed by
+// field, plus the og:/twitter: keys, which are added on first use.
 const genRunIds = { title: 0, meta: 0 };
 
 // Spending guard, not a quality bar. With the exact miss fed back each time, a
@@ -21,11 +22,14 @@ function cleanGenText(raw) {
 }
 
 // Ask Claude for text until it lands inside ranges.min–ranges.max, and return
-// only text that does. Returns null if the run was cancelled. Models can't
-// count characters reliably, so each retry states the measured length and how
-// far off it was. Only the latest miss is sent back, to keep retries cheap.
+// only text that does. min is optional: the social fields only have a maximum,
+// and theirs is fixed rather than set in Settings. Returns null if the run was
+// cancelled. Models can't count characters reliably, so each retry states the
+// measured length and how far off it was. Only the latest miss is sent back,
+// to keep retries cheap.
 async function generateWithinRange({ claudeApiKey, system, context, fieldLabel, ranges, isCancelled, onAttempt }) {
-  const { min, max } = ranges;
+  const { min = 0, max } = ranges;
+  const lengthRule = min ? `${min}-${max} characters` : `${max} characters or fewer`;
   if (min > max) {
     throw new Error(`The ${fieldLabel} range in Settings has a minimum (${min}) above its maximum (${max}).`);
   }
@@ -57,11 +61,11 @@ async function generateWithinRange({ claudeApiKey, system, context, fieldLabel, 
         : `${min - len} under the ${min}-character minimum. Expand it with specific detail from the page`;
       messages.push(
         { role: 'assistant', content: text },
-        { role: 'user', content: `That is ${len} characters, ${miss}, and keep it a complete, natural phrase. It must be ${min}-${max} characters including spaces. Return only the ${fieldLabel} text.` }
+        { role: 'user', content: `That is ${len} characters, ${miss}, and keep it a complete, natural phrase. It must be ${lengthRule}, including spaces. Return only the ${fieldLabel} text.` }
       );
     }
   }
-  throw new Error(`No ${fieldLabel} fit ${min}-${max} characters after ${GEN_MAX_ATTEMPTS} attempts. Try again, or widen the range in Settings (⚙).`);
+  throw new Error(`No ${fieldLabel} met the length limit (${lengthRule}) after ${GEN_MAX_ATTEMPTS} attempts. ${min ? 'Try again, or widen the range in Settings (⚙).' : 'Try again.'}`);
 }
 
 // Client-level content-generation settings (Settings → Clients → Focus
@@ -215,8 +219,8 @@ document.querySelectorAll('[id$="-gen-regen"]').forEach(btn => {
 // Clear any suggestions — called when the page data is refreshed, so stale
 // AI text doesn't linger over freshly-read page metadata.
 function clearGenResults() {
+  Object.keys(genRunIds).forEach(key => { genRunIds[key]++; });
   ['title', 'meta'].forEach(field => {
-    genRunIds[field]++;
     genSuggestions[field] = '';
     document.getElementById(`${field}-gen-result`).classList.add('hidden');
   });
@@ -317,12 +321,34 @@ function buildOGSystemPrompt(key, cfg, insights, brandTerms, clientCtx) {
   return lines.join('\n');
 }
 
+// Hides a social field's result, and stops its run if it is still retrying.
+function makeOGDismissBtn(key, resultEl) {
+  const btn = document.createElement('button');
+  btn.className = 'gen-result-btn';
+  labelIconButton(btn, 'Dismiss');
+  btn.appendChild(svgFromString(
+    '<svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">' +
+    '<line x1="3" y1="3" x2="13" y2="13"/>' +
+    '<line x1="13" y1="3" x2="3" y2="13"/>' +
+    '</svg>'
+  ));
+  btn.addEventListener('click', () => {
+    genRunIds[key]++;
+    resultEl.classList.add('hidden');
+  });
+  return btn;
+}
+
 async function generateOGField(key, bodyEl, btn) {
   if (!pageData || btn.disabled) return;
 
   const cfg = OG_GEN_CONFIG[key];
   const resultEl = bodyEl.querySelector('.gen-result');
   if (!resultEl) return;
+
+  // These rows are rebuilt on every page read, so a detached one is stale too.
+  const runId = genRunIds[key] = (genRunIds[key] || 0) + 1;
+  const isCancelled = () => genRunIds[key] !== runId || !resultEl.isConnected;
 
   btn.disabled = true;
   btn.querySelector('.icon-generate').classList.add('hidden');
@@ -334,6 +360,15 @@ async function generateOGField(key, bodyEl, btn) {
   loadingEl.className = 'gen-result-text';
   loadingEl.textContent = 'Generating…';
   resultEl.appendChild(loadingEl);
+
+  const loadingFooter = document.createElement('div');
+  loadingFooter.className = 'gen-result-footer';
+  loadingFooter.appendChild(document.createElement('span')); // keeps Dismiss on the right
+  const loadingActions = document.createElement('div');
+  loadingActions.className = 'gen-result-actions';
+  loadingActions.appendChild(makeOGDismissBtn(key, resultEl));
+  loadingFooter.appendChild(loadingActions);
+  resultEl.appendChild(loadingFooter);
 
   try {
     const { claudeApiKey } = await browser.storage.local.get('claudeApiKey');
@@ -380,24 +415,12 @@ async function generateOGField(key, bodyEl, btn) {
 
     const system = buildOGSystemPrompt(key, cfg, insights, brandTerms, clientCtx);
 
-    const resp = await claudeFetch({
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'x-api-key': claudeApiKey,
-        'anthropic-version': '2023-06-01',
-        'anthropic-dangerous-direct-browser-access': 'true'
-      },
-      body: JSON.stringify({
-        model: MODEL_LIGHT,
-        max_tokens: 200,
-        system,
-        messages: [{ role: 'user', content: context }]
-      })
+    if (isCancelled()) return;
+    const suggestion = await generateWithinRange({
+      claudeApiKey, system, context, fieldLabel: key, ranges: { max: cfg.maxChars }, isCancelled,
+      onAttempt: n => { loadingEl.textContent = n === 1 ? 'Generating…' : `Generating… (attempt ${n})`; }
     });
-
-    const suggestion = claudeText(resp).trim();
-    if (!suggestion) throw new Error('Empty response from Claude');
+    if (suggestion === null) return;
 
     resultEl.replaceChildren();
 
@@ -415,7 +438,7 @@ async function generateOGField(key, bodyEl, btn) {
     footer.className = 'gen-result-footer';
 
     const metaEl = document.createElement('span');
-    metaEl.className = 'gen-result-meta ' + (suggestion.length > cfg.maxChars ? 'is-count-amber' : 'is-count-green');
+    metaEl.className = 'gen-result-meta is-count-green';
     metaEl.textContent = `${suggestion.length} chars`;
 
     const actions = document.createElement('div');
@@ -451,20 +474,9 @@ async function generateOGField(key, bodyEl, btn) {
       flashCopyBtn(copyBtn);
     });
 
-    const dismissBtn = document.createElement('button');
-    dismissBtn.className = 'gen-result-btn';
-    dismissBtn.title = 'Dismiss';
-    dismissBtn.appendChild(svgFromString(
-      '<svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">' +
-      '<line x1="3" y1="3" x2="13" y2="13"/>' +
-      '<line x1="13" y1="3" x2="3" y2="13"/>' +
-      '</svg>'
-    ));
-    dismissBtn.addEventListener('click', () => resultEl.classList.add('hidden'));
-
     actions.appendChild(regenBtn);
     actions.appendChild(copyBtn);
-    actions.appendChild(dismissBtn);
+    actions.appendChild(makeOGDismissBtn(key, resultEl));
     footer.appendChild(metaEl);
     footer.appendChild(actions);
 
@@ -473,6 +485,7 @@ async function generateOGField(key, bodyEl, btn) {
     resultEl.appendChild(footer);
 
   } catch (err) {
+    if (isCancelled()) return;
     resultEl.replaceChildren();
     resultEl.classList.add('is-error');
     const errEl = document.createElement('div');
@@ -480,6 +493,7 @@ async function generateOGField(key, bodyEl, btn) {
     errEl.textContent = err.message;
     resultEl.appendChild(errEl);
   } finally {
+    if (isCancelled()) resultEl.classList.add('hidden');
     btn.disabled = false;
     btn.querySelector('.icon-generate').classList.remove('hidden');
     btn.querySelector('.icon-spinner').classList.add('hidden');
